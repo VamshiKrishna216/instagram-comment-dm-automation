@@ -56,3 +56,33 @@ jobs:
         working-directory: .
         env:
           WRANGLER_SEND_METRICS: 'false'
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/gvk-instaflow-cloudflare'
+    needs: [backend, dashboard]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: instaflow-production
+      cancel-in-progress: false
+    env:
+      CLOUDFLARE_ACCOUNT_ID: 79b63ce4aa5d5c7baed7760fe397447f
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      WRANGLER_SEND_METRICS: 'false'
+      NEXT_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - uses: astral-sh/setup-uv@v6
+      - run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
+            echo "::error::Configure the CLOUDFLARE_API_TOKEN repository secret."
+            exit 1
+          fi
+      - run: npm ci --prefix frontend
+      - run: npm run frontend:build
+      - run: uv run pywrangler deploy
+      - run: curl --fail --silent --show-error --retry 5 --retry-all-errors https://gvk-instaflow.gvkworkspace9.workers.dev/health | jq -e '.status == "healthy"'
