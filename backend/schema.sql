@@ -53,3 +53,5 @@ CREATE TABLE IF NOT EXISTS instaflow.events (
 CREATE INDEX IF NOT EXISTS events_available ON instaflow.events (available_at) WHERE status = 'queued';
 CREATE INDEX IF NOT EXISTS events_sending ON instaflow.events (account_id) WHERE status = 'sending';
 CREATE INDEX IF NOT EXISTS events_recent ON instaflow.events (received_at DESC);
+
+ALTER TABLE instaflow.accounts ADD COLUMN IF NOT EXISTS client_business_id text;

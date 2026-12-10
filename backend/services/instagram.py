@@ -19,7 +19,9 @@ class MetaError(Exception):
 class Instagram:
     def __init__(self, settings, http_fetch=None):
         self.settings = settings
-        self.api = f"{GRAPH}/{settings.graph_version}"
+        self.unified = bool(settings.login_config_id)
+        host = "https://graph.facebook.com" if self.unified else GRAPH
+        self.api = f"{host}/{settings.graph_version}"
         self.http_fetch = http_fetch
 
     async def request(self, method, url, *, token=None, params=None, files=None, json_body=None):
@@ -79,6 +81,15 @@ class Instagram:
         return data
 
     def authorization_url(self, state):
+        if self.unified:
+            return "https://www.facebook.com/dialog/oauth?" + urlencode({
+                "client_id": self.settings.app_id,
+                "config_id": self.settings.login_config_id,
+                "redirect_uri": self.settings.redirect_uri,
+                "response_type": "code",
+                "prompt": "login",
+                "state": state,
+            })
         return "https://www.instagram.com/oauth/authorize?" + urlencode({
             "client_id": self.settings.app_id,
             "redirect_uri": self.settings.redirect_uri,
@@ -90,6 +101,57 @@ class Instagram:
         })
 
     async def connect(self, code):
+        if self.unified:
+            return await self.connect_unified(code)
+        account, name, token, lifetime = await self.connect_instagram(code)
+        return [(account, name, token, lifetime, None)]
+
+    async def connect_unified(self, code):
+        try:
+            grant = await self.request("GET", f"{self.api}/oauth/access_token", params={
+                "client_id": self.settings.app_id, "client_secret": self.settings.app_secret,
+                "redirect_uri": self.settings.redirect_uri, "code": code,
+            })
+            token = grant["access_token"]
+            profile = await self.request("GET", f"{self.api}/me", token=token,
+                                         params={"fields": "client_business_id"})
+            business = str(profile["client_business_id"])
+            items = {}
+            after = None
+            seen = set()
+            while True:
+                params = {"fields": "id,username", "limit": 100}
+                if after:
+                    params["after"] = after
+                page = await self.request("GET", f"{self.api}/me/assigned_instagram_accounts",
+                                          token=token, params=params)
+                for item in page["data"]:
+                    account = str(item["id"])
+                    if not account.isascii() or not account.isdecimal():
+                        raise ValueError
+                    items[account] = item["username"]
+                paging = page.get("paging", {})
+                if not paging.get("next"):
+                    break
+                after = paging["cursors"]["after"]
+                if not after or after in seen:
+                    raise ValueError
+                seen.add(after)
+            if not items or not business.isascii() or not business.isdecimal():
+                raise ValueError
+            lifetime = int(grant.get("expires_in") or 0)
+            if lifetime < 0:
+                raise ValueError
+            for account in items:
+                response = await self.request("POST", f"{self.api}/{account}/subscribed_apps",
+                                              token=token, params={"subscribed_fields": "comments"})
+                if response.get("success") is not True:
+                    raise MetaError("subscription_failed")
+            return [(account, username, token, lifetime, business) for account, username in items.items()]
+        except (IndexError, KeyError, ValueError, TypeError):
+            raise MetaError("invalid_response") from None
+
+    async def connect_instagram(self, code):
         try:
             credentials = {
                 "client_id": self.settings.app_id,

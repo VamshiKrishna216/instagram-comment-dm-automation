@@ -208,3 +208,36 @@ def test_refresh_and_interrupted_send(site, monkeypatch):
     assert client.portal.call(state.settings.vault.decrypt, row["token"]) == b"refreshed-fixture"
     assert row["later"]
     assert statuses(client) == {"200": "uncertain"}
+
+def test_unified_login_connects_shared_accounts(site, monkeypatch):
+    client, state = site
+    from services.instagram import Instagram
+
+    state.settings.login_config_id = "12345"
+    state.instagram = Instagram(state.settings)
+
+    async def meta(method, url, **kwargs):
+        assert url.startswith("https://graph.facebook.com/")
+        if url.endswith("/oauth/access_token"):
+            assert kwargs["params"]["code"] == "unified-code"
+            return {"access_token": "mock-unified-token"}
+        if url.endswith("/me"):
+            return {"client_business_id": "1234"}
+        if url.endswith("/assigned_instagram_accounts"):
+            return {"data": [{"id": "900", "username": "one"}, {"id": "901", "username": "two"}]}
+        assert method == "POST"
+        assert url.endswith(("/900/subscribed_apps", "/901/subscribed_apps"))
+        return {"success": True}
+
+    monkeypatch.setattr(state.instagram, "request", meta)
+    login(client)
+    url = client.post("/api/accounts/connect").json()["url"]
+    assert urlsplit(url).hostname == "www.facebook.com"
+    query = parse_qs(urlsplit(url).query)
+    assert query["config_id"] == ["12345"]
+    result = client.get("/oauth/instagram/callback", params={
+        "code": "unified-code", "state": query["state"][0],
+    }, follow_redirects=False)
+    assert result.headers["location"].endswith("connected")
+    accounts = client.get("/api/dashboard").json()["accounts"]
+    assert [(item["id"], item["expires_at"]) for item in accounts] == [("900", None), ("901", None)]

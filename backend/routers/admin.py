@@ -109,15 +109,21 @@ async def callback(request: Request, code: str = "", state: str = ""):
     result = "denied"
     if valid and code:
         try:
-            account, username, token, lifetime = await app.instagram.connect(code)
-            encrypted = await app.settings.vault.encrypt(token.encode())
+            accounts = await app.instagram.connect(code)
             async with app.db.transaction() as con:
-                await con.execute("""
-                    INSERT INTO instaflow.accounts (id,username,token,expires_at,refresh_at,status)
-                    VALUES (%s,%s,%s,now()+%s*interval '1 second',now()+%s*interval '1 second','connected')
-                    ON CONFLICT (id) DO UPDATE SET username=excluded.username, token=excluded.token,
-                        expires_at=excluded.expires_at, refresh_at=excluded.refresh_at,status='connected'
-                """, (account, username, encrypted, lifetime, refresh_delay(lifetime)))
+                for account, username, token, lifetime, business in accounts:
+                    encrypted = await app.settings.vault.encrypt(token.encode())
+                    delay = None if business else refresh_delay(lifetime)
+                    await con.execute("""
+                        INSERT INTO instaflow.accounts
+                            (id,username,token,expires_at,refresh_at,status,client_business_id)
+                        VALUES (%s,%s,%s,
+                            COALESCE(now()+%s*interval '1 second','infinity'),
+                            COALESCE(now()+%s*interval '1 second','infinity'),'connected',%s)
+                        ON CONFLICT (id) DO UPDATE SET username=excluded.username, token=excluded.token,
+                            expires_at=excluded.expires_at, refresh_at=excluded.refresh_at,status='connected',
+                            client_business_id=excluded.client_business_id
+                    """, (account, username, encrypted, lifetime or None, delay, business))
             result = "connected"
         except MetaError:
             result = "meta_error"
@@ -218,7 +224,7 @@ async def dashboard(request: Request, _=Depends(require_session)):
     async with request.state.runtime.db.transaction() as con:
         return {
             "accounts": await con.all("""
-                SELECT id,username,expires_at,status FROM instaflow.accounts ORDER BY username
+                SELECT id,username,CASE WHEN isfinite(expires_at) THEN expires_at END AS expires_at,status FROM instaflow.accounts ORDER BY username
             """),
             "campaigns": await con.all("SELECT * FROM instaflow.campaigns ORDER BY updated_at DESC"),
             "recent": await con.all("""

@@ -3,7 +3,7 @@
 import { FormEvent, useEffect, useState } from "react";
 
 const API = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/$/, "");
-type Account = { id: string; username: string; expires_at: string; status: string };
+type Account = { id: string; username: string; expires_at: string | null; status: string };
 type Campaign = {
   account_id: string; media_id: string; name: string; keywords: string[];
   message: string; link: string; disclosure: string; active: boolean;
@@ -222,7 +222,7 @@ export default function Home() {
           <tr><th>Account</th><th>Status</th><th>Token expiry</th><th>Actions</th></tr></thead>
           <tbody>{data.accounts.map(account => <tr key={account.id}>
             <td>@{account.username}<small>{account.id}</small></td><td><span className="status">{label(account.status)}</span></td>
-            <td>{account.status === "disconnected" ? "—" : timestamp(account.expires_at)}</td>
+            <td>{account.status === "disconnected" ? "—" : account.expires_at ? timestamp(account.expires_at) : "No expiry set"}</td>
             <td>{account.status !== "disconnected" && <button disabled={busy} onClick={() => {
               if (window.confirm(`Disconnect @${account.username} and discard pending replies?`)) {
                 void act(async () => { await api(`/api/accounts/${account.id}/disconnect`, "POST"); await refresh(); });
