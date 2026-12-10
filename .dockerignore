@@ -1,0 +1,14 @@
+**
+!backend/
+!backend/**
+!frontend/
+!frontend/**
+**/.env*
+**/.git*
+**/.venv
+**/__pycache__
+**/node_modules
+**/.next
+**/out
+backend/reels_config.json
+backend/tests

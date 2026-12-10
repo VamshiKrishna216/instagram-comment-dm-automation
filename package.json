@@ -5,7 +5,6 @@
   "description": "Instagram comment-to-DM automation workspace with FastAPI backend and Next.js frontend.",
   "scripts": {
     "frontend:dev": "npm --prefix frontend run dev",
-    "frontend:build": "npm --prefix frontend run build",
-    "frontend:start": "npm --prefix frontend run start"
+    "frontend:build": "npm --prefix frontend run build"
   }
 }
