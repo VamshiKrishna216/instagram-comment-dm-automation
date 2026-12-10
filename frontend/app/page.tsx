@@ -1,285 +1,271 @@
 "use client";
 
-import axios from "axios";
-import { useEffect, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
-
-interface ReelConfig {
-  trigger_keyword: string;
-  dm_message: string;
-  comment_reply: string;
-  active: boolean;
-}
-
-interface Reel {
-  id: string;
-  thumbnail_url: string;
-  permalink?: string;
-  caption: string;
-  media_type: string;
-  config: ReelConfig;
-}
-
-interface Stats {
-  total_reels: number;
-  configured: number;
-  using_default: number;
-}
-
-const emptyConfig: ReelConfig = {
-  trigger_keyword: "",
-  dm_message: "",
-  comment_reply: "",
-  active: true
+const API = (process.env.NEXT_PUBLIC_API_URL ?? "").replace(/\/$/, "");
+type Account = { id: string; username: string; expires_at: string; status: string };
+type Campaign = {
+  account_id: string; media_id: string; name: string; keywords: string[];
+  message: string; link: string; disclosure: string; active: boolean;
 };
+type Delivery = {
+  account_id: string; comment_id: string; media_id: string; status: string;
+  detail: string | null; attempts: number; received_at: string;
+};
+type Dashboard = {
+  accounts: Account[]; campaigns: Campaign[]; recent: Delivery[];
+  analytics: { account_id: string; status: string; total: number }[];
+};
+type ReelPage = { items: { id: string; caption?: string }[]; after: string | null };
+type Section = "Overview" | "Accounts" | "Campaigns" | "DM logs";
+const sections: Section[] = ["Overview", "Accounts", "Campaigns", "DM logs"];
 
-export default function Dashboard() {
-  const [reels, setReels] = useState<Reel[]>([]);
-  const [stats, setStats] = useState<Stats | null>(null);
-  const [loading, setLoading] = useState(true);
+class ApiError extends Error {
+  constructor(public status: number, message: string) { super(message); }
+}
+
+async function api<T>(path: string, method = "GET", data?: unknown): Promise<T> {
+  const response = await fetch(API + path, {
+    method, credentials: "include", cache: "no-store",
+    headers: method === "GET" ? {} : { "Content-Type": "application/json", "X-InstaFlow": "1" },
+    body: data === undefined ? undefined : JSON.stringify(data)
+  });
+  if (!response.ok) {
+    const body = await response.json().catch(() => ({}));
+    throw new ApiError(response.status, typeof body.detail === "string" ? body.detail : "Request failed.");
+  }
+  return response.status === 204 ? undefined as T : response.json();
+}
+
+const label = (status: string) => status.replaceAll("_", " ");
+const timestamp = (date: string) => new Date(date).toLocaleString();
+
+function CampaignEditor({ accounts, campaign, onCancel, onSave }: {
+  accounts: Account[]; campaign: Campaign | null; onCancel: () => void;
+  onSave: (item: Campaign) => Promise<void>;
+}) {
+  const [account, setAccount] = useState(campaign?.account_id ?? accounts.find(a => a.status === "connected")?.id ?? "");
+  const [media, setMedia] = useState(campaign?.media_id ?? "");
+  const [reels, setReels] = useState<ReelPage>({ items: [], after: null });
+  const [reelNotice, setReelNotice] = useState("");
+  const [loadingReels, setLoadingReels] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [editingReel, setEditingReel] = useState<Reel | null>(null);
-  const [formData, setFormData] = useState<ReelConfig>(emptyConfig);
 
-  useEffect(() => {
-    void fetchData();
-  }, []);
-
-  async function fetchData() {
+  async function loadReels(after?: string) {
+    setLoadingReels(true);
+    setReelNotice("");
     try {
-      const [reelsResponse, statsResponse] = await Promise.all([
-        axios.get(`${API_URL}/api/reels`),
-        axios.get(`${API_URL}/api/stats`)
-      ]);
-
-      setReels(reelsResponse.data.reels);
-      setStats(statsResponse.data);
+      const query = after ? "?after=" + encodeURIComponent(after) : "";
+      const page = await api<ReelPage>(`/api/accounts/${account}/reels${query}`);
+      setReels(previous => ({ items: after ? [...previous.items, ...page.items] : page.items, after: page.after }));
+      if (!page.items.length) setReelNotice(page.after ? "No reels on this page. Load more to continue." : "No reels found.");
     } catch (error) {
-      console.error("Failed to fetch dashboard data", error);
+      setReelNotice(error instanceof Error ? error.message : "Could not load reels.");
+    } finally {
+      setLoadingReels(false);
+    }
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const value = (key: string) => String(form.get(key) ?? "").trim();
+    setSaving(true);
+    try {
+      await onSave({
+        account_id: account, media_id: media.trim(), name: value("name"),
+        keywords: value("keywords").split(",").map(x => x.trim()).filter(Boolean),
+        message: value("message"), link: value("link"), disclosure: value("disclosure"),
+        active: form.has("active")
+      });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return <form className="panel editor" onSubmit={submit}>
+    <h3>{campaign ? "Edit campaign" : "New campaign"}</h3>
+    <div className="fields">
+      <label>Instagram account<select required value={account} disabled={!!campaign || loadingReels}
+        onChange={e => { setAccount(e.target.value); setReels({ items: [], after: null }); setReelNotice(""); setMedia(""); }}>
+        <option value="">Select an account</option>
+        {accounts.filter(item => item.status === "connected" || item.id === account)
+          .map(item => <option key={item.id} value={item.id}>@{item.username}</option>)}
+      </select></label>
+      <label>Reel ID<input required disabled={!!campaign} inputMode="numeric" pattern="[0-9]{1,32}" value={media}
+        onChange={e => setMedia(e.target.value)} /></label>
+    </div>
+    {!campaign && <div className="actions">
+      <button type="button" disabled={!account || loadingReels} onClick={() => void loadReels()}>Browse reels</button>
+      {!!reels.items.length && <select aria-label="Select a reel" value={media} onChange={e => setMedia(e.target.value)}>
+        <option value="">Select a reel</option>
+        {reels.items.map(reel => <option key={reel.id} value={reel.id}>{reel.caption?.slice(0, 80) || reel.id}</option>)}
+      </select>}
+      {reels.after && <button type="button" disabled={loadingReels} onClick={() => void loadReels(reels.after!)}>Load more</button>}
+      {reelNotice && <span role="status">{reelNotice}</span>}
+    </div>}
+    <label>Campaign name<input name="name" required maxLength={80} defaultValue={campaign?.name} /></label>
+    <label>Keywords, separated by commas<input name="keywords" required maxLength={1620} defaultValue={campaign?.keywords.join(", ")} placeholder="guide, send me the link" /></label>
+    <label>Private reply<textarea name="message" required maxLength={400} defaultValue={campaign?.message} /></label>
+    <div className="fields">
+      <label>Affiliate URL<input type="url" name="link" required maxLength={400} defaultValue={campaign?.link} placeholder="https://" /></label>
+      <label>Affiliate disclosure<input name="disclosure" required maxLength={180} defaultValue={campaign?.disclosure} placeholder="I may earn a commission from this link." /></label>
+    </div>
+    <label className="check"><input type="checkbox" name="active" defaultChecked={campaign?.active ?? false} /> Active</label>
+    <div className="actions"><button className="primary" disabled={saving}>{saving ? "Saving…" : "Save campaign"}</button>
+      <button type="button" onClick={onCancel} disabled={saving}>Cancel</button></div>
+  </form>;
+}
+
+export default function Home() {
+  const [data, setData] = useState<Dashboard | null>(null);
+  const [section, setSection] = useState<Section>("Overview");
+  const [accountFilter, setAccountFilter] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [signedOut, setSignedOut] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [editor, setEditor] = useState<{ campaign: Campaign | null } | null>(null);
+
+  async function refresh() {
+    try {
+      setData(await api<Dashboard>("/api/dashboard"));
+      setSignedOut(false);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 401) {
+        setSignedOut(true);
+        setData(null);
+        return;
+      }
+      throw error;
     } finally {
       setLoading(false);
     }
   }
 
-  function openEditModal(reel: Reel) {
-    setEditingReel(reel);
-    setFormData(reel.config);
+  async function act(task: () => Promise<void>) {
+    setBusy(true);
+    setNotice("");
+    try { await task(); }
+    catch (error) { setNotice(error instanceof Error ? error.message : "Request failed."); }
+    finally { setBusy(false); }
   }
 
-  function closeModal() {
-    setEditingReel(null);
-    setFormData(emptyConfig);
-    setSaving(false);
-  }
-
-  async function handleSave() {
-    if (!editingReel) {
-      return;
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    const result = url.searchParams.get("instagram");
+    if (result) {
+      setSection("Accounts");
+      setNotice(result === "connected" ? "Instagram account connected." :
+        result === "meta_error" ? "Instagram could not complete the connection. Check the app settings and try again."
+          : "Instagram authorization was denied or expired.");
+      url.searchParams.delete("instagram");
+      window.history.replaceState(null, "", url);
     }
+    refresh().catch(error => setNotice(error.message));
+  }, []);
 
-    setSaving(true);
-    try {
-      await axios.put(`${API_URL}/api/reels/${editingReel.id}`, formData);
-      await fetchData();
-      closeModal();
-    } catch (error) {
-      console.error("Failed to save reel config", error);
-      setSaving(false);
-    }
-  }
+  const accountName = (id: string) => data?.accounts.find(item => item.id === id)?.username ?? id;
 
-  if (loading) {
-    return (
-      <main className="min-h-screen flex items-center justify-center px-6">
-        <div className="glass rounded-[32px] px-10 py-12 text-center">
-          <div className="mx-auto h-14 w-14 animate-spin rounded-full border-4 border-white/20 border-t-white" />
-          <p className="mt-5 text-lg tracking-wide text-white/85">Loading your automation dashboard...</p>
+  return <main className="shell">
+    <header className="header">
+      <div className="branding"><span className="logo" aria-hidden="true">↗</span><h1>GVK InstaFlow</h1></div>
+      {data && <div className="actions">
+        <button disabled={busy} onClick={() => void act(refresh)}>Refresh</button>
+        <button disabled={busy} onClick={() => void act(async () => {
+          await api("/api/logout", "POST"); setEditor(null); setAccountFilter(""); await refresh();
+        })}>Sign out</button>
+      </div>}
+    </header>
+    {notice && <p className="notice" role="status">{notice}</p>}
+    {loading && <p role="status">Loading dashboard…</p>}
+    {signedOut && <form className="panel signin" onSubmit={event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const password = new FormData(form).get("password");
+      void act(async () => { await api("/api/login", "POST", { password }); form.reset(); await refresh(); });
+    }}>
+      <h2>Admin sign in</h2>
+      <label>Password<input name="password" type="password" autoComplete="current-password" required maxLength={512} /></label>
+      <button className="primary" disabled={busy}>Sign in</button>
+    </form>}
+    {!loading && !data && !signedOut && <button onClick={() => void act(refresh)}>Retry</button>}
+    {data && <>
+      <nav aria-label="Dashboard sections">
+        {sections.map(item => <button key={item} aria-current={item === section ? "page" : undefined}
+          onClick={() => { setSection(item); setEditor(null); }}>{item}</button>)}
+      </nav>
+      {section === "Overview" && <section>
+        <div className="sectionHead"><div><h2>Overview</h2><p>Activity across your Instagram accounts.</p></div></div>
+        <div className="cards">
+          {[
+            ["Connected accounts", data.accounts.filter(account => account.status === "connected").length],
+            ["Active campaigns", data.campaigns.filter(campaign => campaign.active).length],
+            ["Private replies sent · 30 days", data.analytics.filter(row => row.status === "sent").reduce((sum, row) => sum + row.total, 0)]
+          ].map(([title, count]) => <article className="panel metric" key={title}><span>{title}</span><strong>{count}</strong></article>)}
         </div>
-      </main>
-    );
-  }
-
-  return (
-    <main className="min-h-screen px-4 py-6 md:px-8 md:py-10">
-      <div className="mx-auto max-w-7xl">
-        <section className="stagger-in rounded-[36px] border border-white/10 bg-black/15 px-6 py-8 md:px-10 md:py-12">
-          <div className="flex flex-col gap-8 md:flex-row md:items-end md:justify-between">
-            <div className="max-w-3xl">
-              <p className="mb-3 text-sm uppercase tracking-[0.35em] text-white/60">Instagram Growth Engine</p>
-              <h1 className="text-4xl font-semibold leading-tight md:text-6xl">
-                Turn comments into instant DMs with a dashboard built for your repo.
-              </h1>
-              <p className="mt-4 max-w-2xl text-base leading-7 text-white/72 md:text-lg">
-                Manage per-reel triggers, DM copy, and comment replies from one place. The backend listens for Meta
-                webhook events and fires the configured automation when the keyword matches.
-              </p>
-            </div>
-
-            <div className="panel rounded-[28px] p-5 md:w-[320px]">
-              <p className="text-xs uppercase tracking-[0.3em] text-white/55">Webhook Route</p>
-              <p className="mt-3 break-all font-mono text-sm text-white/85">{`${API_URL}/webhook`}</p>
-              <p className="mt-4 text-sm text-white/65">Use this URL in your Meta app after deploying the backend.</p>
-            </div>
-          </div>
-        </section>
-
-        {stats && (
-          <section className="mt-8 grid grid-cols-1 gap-4 md:grid-cols-3">
-            {[
-              { label: "Total Reels", value: stats.total_reels, tone: "from-orange-500/30 to-pink-500/30" },
-              { label: "Configured", value: stats.configured, tone: "from-emerald-500/30 to-teal-500/30" },
-              { label: "Using Default", value: stats.using_default, tone: "from-indigo-500/30 to-sky-500/30" }
-            ].map((item, index) => (
-              <article
-                key={item.label}
-                className={`stagger-in glass rounded-[28px] bg-gradient-to-br ${item.tone} p-6`}
-                style={{ animationDelay: `${index * 80}ms` }}
-              >
-                <p className="text-sm uppercase tracking-[0.3em] text-white/62">{item.label}</p>
-                <p className="mt-4 text-5xl font-semibold">{item.value}</p>
-              </article>
-            ))}
-          </section>
-        )}
-
-        <section className="mt-8">
-          <div className="mb-4 flex items-center justify-between">
-            <h2 className="text-2xl font-semibold">Your Media</h2>
-            <p className="text-sm text-white/65">Click any card to edit trigger and response behavior.</p>
-          </div>
-
-          <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-4">
-            {reels.map((reel, index) => (
-              <button
-                key={reel.id}
-                type="button"
-                onClick={() => openEditModal(reel)}
-                className="stagger-in group text-left"
-                style={{ animationDelay: `${index * 50}ms` }}
-              >
-                <article className="glass overflow-hidden rounded-[28px] transition duration-300 group-hover:-translate-y-1 group-hover:shadow-2xl">
-                  <div className="relative aspect-[4/5] bg-black/30">
-                    {reel.thumbnail_url ? (
-                      <img src={reel.thumbnail_url} alt={reel.caption || "Instagram media"} className="h-full w-full object-cover" />
-                    ) : (
-                      <div className="flex h-full items-center justify-center text-sm text-white/45">No preview available</div>
-                    )}
-                    <div className="absolute left-3 top-3 rounded-full bg-black/50 px-3 py-1 text-xs uppercase tracking-[0.2em] text-white/80">
-                      {reel.media_type}
-                    </div>
-                    <div
-                      className={`absolute right-3 top-3 rounded-full px-3 py-1 text-xs font-semibold ${
-                        reel.config.active ? "bg-emerald-500 text-white" : "bg-white/20 text-white/85"
-                      }`}
-                    >
-                      {reel.config.active ? "Active" : "Paused"}
-                    </div>
-                  </div>
-                  <div className="p-4">
-                    <p className="line-clamp-2 min-h-[3rem] text-sm leading-6 text-white/90">
-                      {reel.caption || "No caption"}
-                    </p>
-                    <div className="mt-4 flex items-center justify-between gap-3 text-xs uppercase tracking-[0.18em] text-white/55">
-                      <span>Trigger</span>
-                      <span className="truncate rounded-full bg-white/10 px-3 py-1 text-white/84">
-                        {reel.config.trigger_keyword || "none"}
-                      </span>
-                    </div>
-                  </div>
-                </article>
-              </button>
-            ))}
-          </div>
-        </section>
-
-        {editingReel && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={closeModal}>
-            <div className="panel w-full max-w-3xl rounded-[32px] p-6 md:p-8" onClick={(event) => event.stopPropagation()}>
-              <div className="flex items-start justify-between gap-4">
-                <div>
-                  <p className="text-xs uppercase tracking-[0.3em] text-white/55">Configure Automation</p>
-                  <h3 className="mt-2 text-3xl font-semibold">Edit reel workflow</h3>
-                </div>
-                <button type="button" onClick={closeModal} className="rounded-full bg-white/10 px-3 py-2 text-sm text-white/75">
-                  Close
-                </button>
-              </div>
-
-              <div className="mt-6 grid gap-5">
-                <label className="grid gap-2">
-                  <span className="text-sm uppercase tracking-[0.22em] text-white/58">Trigger keyword</span>
-                  <input
-                    type="text"
-                    value={formData.trigger_keyword}
-                    onChange={(event) => setFormData({ ...formData, trigger_keyword: event.target.value })}
-                    placeholder="info"
-                    className="rounded-2xl border border-white/15 bg-white/8 px-4 py-3 text-white outline-none transition focus:border-orange-300"
-                  />
-                </label>
-
-                <label className="grid gap-2">
-                  <span className="text-sm uppercase tracking-[0.22em] text-white/58">DM message</span>
-                  <textarea
-                    value={formData.dm_message}
-                    onChange={(event) => setFormData({ ...formData, dm_message: event.target.value })}
-                    placeholder="Thanks for your interest. Check your DMs."
-                    className="min-h-28 rounded-2xl border border-white/15 bg-white/8 px-4 py-3 text-white outline-none transition focus:border-pink-300"
-                  />
-                </label>
-
-                <label className="grid gap-2">
-                  <span className="text-sm uppercase tracking-[0.22em] text-white/58">Comment reply</span>
-                  <textarea
-                    value={formData.comment_reply}
-                    onChange={(event) => setFormData({ ...formData, comment_reply: event.target.value })}
-                    placeholder="Sent you a DM."
-                    className="min-h-28 rounded-2xl border border-white/15 bg-white/8 px-4 py-3 text-white outline-none transition focus:border-indigo-300"
-                  />
-                </label>
-
-                <label className="flex items-center gap-3 rounded-2xl border border-white/12 bg-white/6 px-4 py-4">
-                  <input
-                    type="checkbox"
-                    checked={formData.active}
-                    onChange={(event) => setFormData({ ...formData, active: event.target.checked })}
-                    className="h-5 w-5"
-                  />
-                  <span className="text-white/88">Enable automation for this reel</span>
-                </label>
-              </div>
-
-              <div className="mt-8 flex flex-col gap-3 sm:flex-row">
-                <button
-                  type="button"
-                  onClick={() => void handleSave()}
-                  disabled={saving}
-                  className="rounded-2xl bg-gradient-to-r from-orange-500 to-pink-500 px-6 py-4 font-semibold text-white transition hover:brightness-110 disabled:opacity-65"
-                >
-                  {saving ? "Saving..." : "Save changes"}
-                </button>
-                <button
-                  type="button"
-                  onClick={closeModal}
-                  className="rounded-2xl border border-white/14 bg-white/8 px-6 py-4 font-semibold text-white/84"
-                >
-                  Cancel
-                </button>
-                {editingReel.permalink && (
-                  <a
-                    href={editingReel.permalink}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="rounded-2xl border border-white/14 bg-transparent px-6 py-4 font-semibold text-white/84"
-                  >
-                    Open on Instagram
-                  </a>
-                )}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
-    </main>
-  );
+        <div className="panel"><h3>Delivery by account · Last 30 days</h3>
+          {data.analytics.length ? <div className="table"><table><thead><tr><th>Account</th><th>Status</th><th>Comments</th></tr></thead>
+            <tbody>{[...data.analytics].sort((a, b) => a.account_id.localeCompare(b.account_id) || a.status.localeCompare(b.status))
+              .map(row => <tr key={row.account_id + row.status}><td>@{accountName(row.account_id)}</td><td><span className="status">{label(row.status)}</span></td><td>{row.total}</td></tr>)}</tbody>
+          </table></div> : <p>No comment activity yet.</p>}
+        </div>
+      </section>}
+      {section === "Accounts" && <section>
+        <div className="sectionHead"><div><h2>Accounts</h2><p>Connect Instagram business and creator accounts.</p></div>
+          <button className="primary" disabled={busy} onClick={() => void act(async () => {
+            const { url } = await api<{url: string}>("/api/accounts/connect", "POST");
+            window.location.assign(url);
+          })}>Connect Instagram</button>
+        </div>
+        <div className="panel">{data.accounts.length ? <div className="table"><table><thead>
+          <tr><th>Account</th><th>Status</th><th>Token expiry</th><th>Actions</th></tr></thead>
+          <tbody>{data.accounts.map(account => <tr key={account.id}>
+            <td>@{account.username}<small>{account.id}</small></td><td><span className="status">{label(account.status)}</span></td>
+            <td>{account.status === "disconnected" ? "—" : timestamp(account.expires_at)}</td>
+            <td>{account.status !== "disconnected" && <button disabled={busy} onClick={() => {
+              if (window.confirm(`Disconnect @${account.username} and discard pending replies?`)) {
+                void act(async () => { await api(`/api/accounts/${account.id}/disconnect`, "POST"); await refresh(); });
+              }
+            }}>Disconnect</button>}</td>
+          </tr>)}</tbody>
+        </table></div> : <p>No connected accounts. Use Connect Instagram to get started.</p>}</div>
+      </section>}
+      {section === "Campaigns" && <section>
+        <div className="sectionHead"><div><h2>Campaigns</h2><p>Send a private reply when a comment matches a keyword on a configured reel.</p></div>
+          <button className="primary" disabled={busy || !data.accounts.some(account => account.status === "connected")}
+            onClick={() => setEditor({ campaign: null })}>New campaign</button>
+        </div>
+        {editor && <CampaignEditor key={editor.campaign ? editor.campaign.account_id + editor.campaign.media_id : "new"}
+          accounts={data.accounts} campaign={editor.campaign} onCancel={() => setEditor(null)} onSave={item => act(async () => {
+            const { account_id, media_id, ...value } = item;
+            await api(`/api/accounts/${account_id}/campaigns/${media_id}`, "PUT", value);
+            setEditor(null); await refresh(); setNotice("Campaign saved.");
+          })} />}
+        <div className="panel">{data.campaigns.length ? <div className="table"><table><thead>
+          <tr><th>Campaign</th><th>Account</th><th>Keywords</th><th>Status</th><th>Actions</th></tr></thead>
+          <tbody>{data.campaigns.map(campaign => <tr key={campaign.account_id + ":" + campaign.media_id}>
+            <td>{campaign.name}<small>Reel {campaign.media_id}</small></td><td>@{accountName(campaign.account_id)}</td>
+            <td>{campaign.keywords.join(", ")}</td><td><span className="status">{campaign.active ? "Active" : "Paused"}</span></td>
+            <td><button disabled={busy} onClick={() => setEditor({ campaign })}>Edit</button></td>
+          </tr>)}</tbody>
+        </table></div> : <p>No campaigns yet.</p>}</div>
+      </section>}
+      {section === "DM logs" && <section>
+        <div className="sectionHead"><div><h2>DM logs</h2><p>Delivery results for the latest 100 comment events.</p></div>
+          <label>Filter by account<select value={accountFilter} onChange={e => setAccountFilter(e.target.value)}>
+            <option value="">All accounts</option>{data.accounts.map(item => <option key={item.id} value={item.id}>@{item.username}</option>)}
+          </select></label>
+        </div>
+        <div className="panel"><div className="table"><table><thead>
+          <tr><th>Received</th><th>Account</th><th>Comment ID</th><th>Result</th><th>Attempts</th></tr>
+        </thead><tbody>{data.recent.filter(row => !accountFilter || row.account_id === accountFilter).map(row =>
+          <tr key={row.account_id + ":" + row.comment_id}><td>{timestamp(row.received_at)}</td>
+            <td>@{accountName(row.account_id)}</td><td>{row.comment_id}</td><td><span className="status">{label(row.status)}</span>
+              {row.detail && <small>{label(row.detail)}</small>}</td><td>{row.attempts}</td></tr>
+        )}</tbody></table></div>
+        {!data.recent.some(row => !accountFilter || row.account_id === accountFilter) && <p>No recorded events for this selection.</p>}</div>
+      </section>}
+    </>}
+  </main>;
 }

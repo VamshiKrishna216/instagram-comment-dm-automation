@@ -1,13 +1,6 @@
 /** @type {import('next').NextConfig} */
-const nextConfig = {
-  images: {
-    remotePatterns: [
-      {
-        protocol: "https",
-        hostname: "**"
-      }
-    ]
-  }
+module.exports = {
+  output: "export",
+  poweredByHeader: false,
+  experimental: { cpus: 2 }
 };
-
-module.exports = nextConfig;

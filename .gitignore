@@ -10,3 +10,9 @@ __pycache__/
 *.log
 backend/.env
 backend/reels_config.json
+frontend/out/
+.venv-workers/
+python_modules/
+.wrangler/
+.dev.vars*
+wrangler.local.toml

@@ -3,8 +3,8 @@ import type { ReactNode } from "react";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Instagram Comment-to-DM Automation",
-  description: "Manage keyword-triggered Instagram DMs and comment replies from one dashboard."
+  title: "GVK InstaFlow",
+  description: "Manage Instagram accounts, reel campaigns, and private replies."
 };
 
 export default function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
