@@ -1,6 +1,7 @@
+import asyncio
+import json
+import secrets
 from urllib.parse import urlencode
-
-import requests
 
 GRAPH = "https://graph.instagram.com"
 SCOPES = "instagram_business_basic,instagram_business_manage_comments"
@@ -16,35 +17,66 @@ class MetaError(Exception):
 
 
 class Instagram:
-    def __init__(self, settings):
+    def __init__(self, settings, http_fetch=None):
         self.settings = settings
         self.api = f"{GRAPH}/{settings.graph_version}"
+        self.http_fetch = http_fetch
 
-    def request(self, method, url, *, token=None, **kwargs):
+    async def request(self, method, url, *, token=None, params=None, files=None, json_body=None):
         headers = {"Authorization": f"Bearer {token}"} if token else {}
+        if params:
+            url += "?" + urlencode(params)
+        body = None
+        if files:
+            boundary = secrets.token_hex(16)
+            headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+            parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'
+                     for key, (_, value) in files.items()]
+            body = "".join(parts) + f"--{boundary}--\r\n"
+        if json_body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(json_body)
         try:
-            with requests.request(method, url, headers=headers, timeout=(4, 8),
-                                  allow_redirects=False, **kwargs) as response:
-                try:
-                    data = response.json()
-                except ValueError:
-                    data = {}
-                if not isinstance(data, dict):
-                    data = {}
-                error = data.get("error")
-                code = error.get("code") if isinstance(error, dict) else None
-                if response.status_code == 429 or code in THROTTLED:
-                    delay = response.headers.get("Retry-After", "")
-                    raise MetaError("throttled", code, int(delay) if delay.isdigit() and len(delay) < 8 else 0)
-                if response.status_code >= 500 or response.status_code == 408:
-                    raise MetaError("uncertain", code)
-                if not response.ok or error or response.is_redirect:
-                    raise MetaError("rejected", code)
-                return data
-        except requests.ConnectTimeout:
-            raise MetaError("not_connected") from None
-        except requests.RequestException:
+            async with asyncio.timeout(12):
+                if self.http_fetch is not None:
+                    options = {"method": method, "headers": headers, "redirect": "manual"}
+                    if body is not None:
+                        options["body"] = body
+                    response = await self.http_fetch(url, **options)
+                    status = response.status
+                    response_headers = response.headers
+                    payload = await response.text()
+                else:
+                    import httpx
+                    async with httpx.AsyncClient(timeout=8, follow_redirects=False) as client:
+                        response = await client.request(method, url, headers=headers, content=body)
+                    status = response.status_code
+                    response_headers = response.headers
+                    payload = response.text
+        except Exception as error:
+            # Only a proven connection-establishment timeout can be retried as an unsent request.
+            if self.http_fetch is None:
+                import httpx
+                if isinstance(error, httpx.ConnectTimeout):
+                    raise MetaError("not_connected") from None
             raise MetaError("uncertain") from None
+
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        error = data.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        if status == 429 or code in THROTTLED:
+            delay = response_headers.get("retry-after") or ""
+            raise MetaError("throttled", code, int(delay) if delay.isdigit() and len(delay) < 8 else 0)
+        if status >= 500 or status == 408:
+            raise MetaError("uncertain", code)
+        if not 200 <= status < 300 or error:
+            raise MetaError("rejected", code)
+        return data
 
     def authorization_url(self, state):
         return "https://www.instagram.com/oauth/authorize?" + urlencode({
@@ -57,7 +89,7 @@ class Instagram:
             "force_reauth": "true",
         })
 
-    def connect(self, code):
+    async def connect(self, code):
         try:
             credentials = {
                 "client_id": self.settings.app_id,
@@ -66,24 +98,24 @@ class Instagram:
                 "grant_type": "authorization_code",
                 "code": code,
             }
-            short = self.request("POST", "https://api.instagram.com/oauth/access_token",
+            short = await self.request("POST", "https://api.instagram.com/oauth/access_token",
                                  files={key: (None, value) for key, value in credentials.items()})
             if "data" in short:
                 short = short["data"][0]
-            long = self.request("GET", f"{GRAPH}/access_token", params={
+            long = await self.request("GET", f"{GRAPH}/access_token", params={
                 "grant_type": "ig_exchange_token",
                 "client_secret": self.settings.app_secret,
                 "access_token": short["access_token"],
             })
             token = long["access_token"]
-            profile = self.request("GET", f"{self.api}/me", token=token,
+            profile = await self.request("GET", f"{self.api}/me", token=token,
                                    params={"fields": "user_id,username"})
             if "data" in profile:
                 profile = profile["data"][0]
             account = str(profile["user_id"])
             if not account.isascii() or not account.isdecimal():
                 raise ValueError
-            subscribed = self.request("POST", f"{self.api}/{account}/subscribed_apps",
+            subscribed = await self.request("POST", f"{self.api}/{account}/subscribed_apps",
                                       token=token, params={"subscribed_fields": "comments"})
             if subscribed.get("success") is not True:
                 raise MetaError("subscription_failed")
@@ -91,8 +123,8 @@ class Instagram:
         except (IndexError, KeyError, ValueError, TypeError):
             raise MetaError("invalid_response") from None
 
-    def refresh(self, token):
-        data = self.request("GET", f"{GRAPH}/refresh_access_token", params={
+    async def refresh(self, token):
+        data = await self.request("GET", f"{GRAPH}/refresh_access_token", params={
             "grant_type": "ig_refresh_token", "access_token": token,
         })
         try:
@@ -100,8 +132,8 @@ class Instagram:
         except (KeyError, ValueError, TypeError):
             raise MetaError("invalid_response") from None
 
-    def send_dm(self, account, token, comment_id, message):
-        data = self.request("POST", f"{self.api}/{account}/messages", token=token, json={
+    async def send_dm(self, account, token, comment_id, message):
+        data = await self.request("POST", f"{self.api}/{account}/messages", token=token, json_body={
             "recipient": {"comment_id": comment_id},
             "message": {"text": message},
         })
@@ -109,18 +141,18 @@ class Instagram:
             raise MetaError("uncertain")
         return data["message_id"]
 
-    def reels(self, account, token, after=None):
+    async def reels(self, account, token, after=None):
         params = {"fields": "id,media_product_type,caption,permalink", "limit": 50}
         if after:
             params["after"] = after
-        data = self.request("GET", f"{self.api}/{account}/media", token=token, params=params)
+        data = await self.request("GET", f"{self.api}/{account}/media", token=token, params=params)
         paging = data.get("paging", {})
         return {
             "items": [item for item in data.get("data", []) if item.get("media_product_type") == "REELS"],
             "after": paging.get("cursors", {}).get("after") if paging.get("next") else None,
         }
 
-    def verify_reel(self, account, token, media_id):
-        media = self.request("GET", f"{self.api}/{media_id}", token=token,
+    async def verify_reel(self, account, token, media_id):
+        media = await self.request("GET", f"{self.api}/{media_id}", token=token,
                              params={"fields": "id,owner,media_product_type"})
         return str((media.get("owner") or {}).get("id")) == account and media.get("media_product_type") == "REELS"

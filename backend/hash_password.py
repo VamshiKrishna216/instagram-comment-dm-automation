@@ -1,6 +1,13 @@
 import hashlib
 import secrets
+import sys
 from getpass import getpass
+
+if sys.argv[1:] == ["--worker"]:
+    password = secrets.token_urlsafe(32)
+    print("Admin password (save privately):", password)
+    print("ADMIN_PASSWORD_HASH:", "sha256:" + hashlib.sha256(password.encode()).hexdigest())
+    raise SystemExit
 
 password = getpass("Admin password (at least 16 characters): ")
 if len(password) < 16:

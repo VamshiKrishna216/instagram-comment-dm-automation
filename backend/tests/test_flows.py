@@ -6,6 +6,7 @@ import time
 from urllib.parse import parse_qs, urlsplit
 
 import psycopg
+from psycopg.rows import dict_row
 import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
@@ -36,7 +37,7 @@ def site(monkeypatch):
     app = create_app(Settings(), start_worker=False)
     with TestClient(app, base_url="https://testserver",
                     headers={"Origin": "https://testserver", "X-InstaFlow": "1"}) as client:
-        yield client, app.state
+        yield client, app.state.runtime
 
 
 def login(client):
@@ -49,7 +50,7 @@ def login(client):
 def connect(client, state, monkeypatch, account="900"):
     meta_calls = []
 
-    def request(method, url, **kwargs):
+    async def request(method, url, **kwargs):
         meta_calls.append((method, url))
         if url.endswith("/oauth/access_token"):
             assert kwargs["files"]["code"] == (None, "mock-code")
@@ -79,7 +80,10 @@ def connect(client, state, monkeypatch, account="900"):
 
 
 def campaign(client, state, monkeypatch, account="900"):
-    monkeypatch.setattr(state.instagram, "verify_reel", lambda owner, token, media: (owner, media) == (account, "501"))
+    async def verify_reel(owner, token, media):
+        return (owner, media) == (account, "501")
+
+    monkeypatch.setattr(state.instagram, "verify_reel", verify_reel)
     response = client.put(f"/api/accounts/{account}/campaigns/501", json={
         "name": "Guide", "keywords": ["GUIDE"], "message": "Here is the guide.",
         "link": "https://example.com/affiliate", "disclosure": "I may earn a commission.",
@@ -89,7 +93,7 @@ def campaign(client, state, monkeypatch, account="900"):
     return response
 
 
-def event(client, state, *, account="900", comment="200", media="501", text="Ｇｕｉｄｅ please",
+def event(client, state, *, account="900", comment="200", media="501", text="\uff27\uff55\uff49\uff44\uff45 please",
           signed=True, age=0, author="700"):
     body = json.dumps({"object": "instagram", "entry": [{
         "id": account, "time": int(time.time()) - age, "changes": [{
@@ -116,11 +120,11 @@ def test_admin_oauth_and_encryption(site, monkeypatch):
     login(client)
     connect(client, state, monkeypatch)
     connect(client, state, monkeypatch, "901")
-    with state.db.transaction() as con:
+    with psycopg.connect(os.environ["INSTAFLOW_TEST_DSN"], row_factory=dict_row) as con:
         tokens = con.execute("SELECT id, token FROM instaflow.accounts ORDER BY id").fetchall()
     for row in tokens:
         assert b"long-fixture" not in row["token"]
-        assert state.settings.vault.decrypt(row["token"]) == f"long-fixture-{row['id']}".encode()
+        assert client.portal.call(state.settings.vault.decrypt, row["token"]) == f"long-fixture-{row['id']}".encode()
     assert "token" not in client.get("/api/dashboard").json()["accounts"][0]
     assert client.post("/api/logout").status_code == 204
     assert client.get("/api/dashboard").status_code == 401
@@ -142,20 +146,20 @@ def test_webhook_verification_scoping_and_deduplication(site, monkeypatch):
     assert event(client, state, comment="207", signed=False).status_code == 403
     diagnostics = []
 
-    def send(account, token, comment, message):
+    async def send(account, token, comment, message):
         diagnostics.append((account, token, comment, message))
         return "fixture-message-id"
 
     monkeypatch.setattr(state.instagram, "send_dm", send)
-    while process_one(state):
-        with state.db.transaction() as con:
+    while client.portal.call(process_one, state):
+        with psycopg.connect(os.environ["INSTAFLOW_TEST_DSN"], row_factory=dict_row) as con:
             con.execute("UPDATE instaflow.accounts SET next_send_at=now()")
     assert statuses(client) == {"200": "sent", "201": "skipped", "202": "skipped",
                                 "203": "skipped", "206": "skipped"}
     assert diagnostics == [("900", "long-fixture-900", "200",
                             "Here is the guide.\n\nI may earn a commission.\n\nhttps://example.com/affiliate")]
     assert event(client, state).status_code == 200
-    assert not process_one(state)
+    assert not client.portal.call(process_one, state)
 
 
 def test_persisted_rate_limit_and_ambiguous_outcome(site, monkeypatch):
@@ -165,24 +169,24 @@ def test_persisted_rate_limit_and_ambiguous_outcome(site, monkeypatch):
     campaign(client, state, monkeypatch)
     assert event(client, state).status_code == 200
 
-    def throttle(*args):
+    async def throttle(*args):
         raise MetaError("throttled", retry_after=120)
 
     monkeypatch.setattr(state.instagram, "send_dm", throttle)
-    assert process_one(state)
+    assert client.portal.call(process_one, state)
     assert statuses(client) == {"200": "queued"}
-    assert not process_one(state)
-    with state.db.transaction() as con:
+    assert not client.portal.call(process_one, state)
+    with psycopg.connect(os.environ["INSTAFLOW_TEST_DSN"], row_factory=dict_row) as con:
         con.execute("UPDATE instaflow.accounts SET next_send_at=now()")
         con.execute("UPDATE instaflow.events SET available_at=now()")
 
-    def timeout(*args):
+    async def timeout(*args):
         raise MetaError("uncertain")
 
     monkeypatch.setattr(state.instagram, "send_dm", timeout)
-    assert process_one(state)
+    assert client.portal.call(process_one, state)
     assert statuses(client) == {"200": "uncertain"}
-    assert not process_one(state)
+    assert not client.portal.call(process_one, state)
     assert client.get("/api/dashboard").json()["recent"][0]["attempts"] == 2
 
 
@@ -191,13 +195,16 @@ def test_refresh_and_interrupted_send(site, monkeypatch):
     login(client)
     connect(client, state, monkeypatch)
     assert event(client, state).status_code == 200
-    with state.db.transaction() as con:
+    with psycopg.connect(os.environ["INSTAFLOW_TEST_DSN"], row_factory=dict_row) as con:
         con.execute("UPDATE instaflow.accounts SET refresh_at=now()")
         con.execute("UPDATE instaflow.events SET status='sending', updated_at=now()-interval '6 minutes'")
-    monkeypatch.setattr(state.instagram, "refresh", lambda token: ("refreshed-fixture", 5_184_000))
-    maintain(state)
-    with state.db.transaction() as con:
+    async def refresh(token):
+        return "refreshed-fixture", 5_184_000
+
+    monkeypatch.setattr(state.instagram, "refresh", refresh)
+    client.portal.call(maintain, state)
+    with psycopg.connect(os.environ["INSTAFLOW_TEST_DSN"], row_factory=dict_row) as con:
         row = con.execute("SELECT token, refresh_at > now()+interval '45 days' AS later FROM instaflow.accounts").fetchone()
-    assert state.settings.vault.decrypt(row["token"]) == b"refreshed-fixture"
+    assert client.portal.call(state.settings.vault.decrypt, row["token"]) == b"refreshed-fixture"
     assert row["later"]
     assert statuses(client) == {"200": "uncertain"}

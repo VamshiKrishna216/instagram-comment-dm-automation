@@ -1,0 +1,12 @@
+[project]
+name = "gvk-instaflow"
+version = "1.0.0"
+requires-python = ">=3.13"
+dependencies = [
+    "asyncpg>=0.30,<1",
+    "fastapi>=0.115,<1",
+    "python-dotenv>=1.0,<2",
+]
+
+[dependency-groups]
+dev = ["workers-py", "workers-runtime-sdk"]

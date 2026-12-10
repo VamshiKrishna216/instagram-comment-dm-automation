@@ -3,7 +3,7 @@ name: Verify InstaFlow
 on:
   pull_request:
   push:
-    branches: [main, gvk-instaflow]
+    branches: [main, gvk-instaflow, gvk-instaflow-cloudflare]
 
 permissions:
   contents: read
@@ -33,7 +33,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install -r requirements.txt pytest httpx
+      - run: python -m pip install -r requirements.txt pytest 'psycopg[binary]>=3.2,<4'
       - run: python -m pytest -q
   dashboard:
     runs-on: ubuntu-latest
@@ -51,3 +51,8 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run build
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run pywrangler deploy --dry-run
+        working-directory: .
+        env:
+          WRANGLER_SEND_METRICS: 'false'

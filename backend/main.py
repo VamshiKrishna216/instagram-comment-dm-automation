@@ -1,7 +1,8 @@
+import asyncio
 import logging
-import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -18,34 +19,32 @@ from services.worker import run
 logger = logging.getLogger(__name__)
 
 
-def create_app(settings=None, *, start_worker=True):
-    settings = settings or Settings()
+def runtime(settings, hyperdrive=None, http_fetch=None):
+    return SimpleNamespace(settings=settings, db=Database(settings.database_url, hyperdrive),
+                           instagram=Instagram(settings, http_fetch), wake=asyncio.Event())
+
+
+def create_app(settings=None, *, start_worker=True, cloud_runtime=None):
+    if cloud_runtime is None:
+        settings = settings or Settings()
 
     @asynccontextmanager
     async def lifespan(app):
-        app.state.db = Database(settings.database_url)
-        app.state.db.pool.open()
+        if cloud_runtime is not None:
+            yield
+            return
+        app.state.runtime = runtime(settings)
+        await app.state.runtime.db.initialize()
+        worker = asyncio.create_task(run(app.state.runtime)) if start_worker else None
         try:
-            app.state.db.initialize()
-            app.state.instagram = Instagram(settings)
-            app.state.wake = threading.Event()
-            stop = threading.Event()
-            worker = threading.Thread(target=run, args=(app.state, stop), daemon=True)
-            if start_worker:
-                worker.start()
-            try:
-                yield
-            finally:
-                if start_worker:
-                    stop.set()
-                    app.state.wake.set()
-                    worker.join(20)
+            yield
         finally:
-            app.state.db.pool.close()
+            if worker:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
 
     app = FastAPI(title="GVK InstaFlow", lifespan=lifespan, docs_url=None,
                   redoc_url=None, openapi_url=None)
-    app.state.settings = settings
 
     @app.exception_handler(RequestValidationError)
     async def invalid_input(request, error):
@@ -54,33 +53,36 @@ def create_app(settings=None, *, start_worker=True):
     @app.middleware("http")
     async def protect_response(request: Request, call_next):
         try:
+            request.state.runtime = (
+                cloud_runtime(request.scope["env"]) if cloud_runtime else app.state.runtime
+            )
             response = await call_next(request)
         except Exception:
             logger.error("Request processing failed")
             response = JSONResponse({"detail": "Service temporarily unavailable"}, status_code=503)
-        if request.url.path.startswith(("/api/", "/oauth/", "/webhook", "/health")):
-            response.headers["Cache-Control"] = "no-store"
+        response.headers["Cache-Control"] = "no-store"
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         return response
 
-    app.add_middleware(
-        CORSMiddleware, allow_origins=[settings.dashboard], allow_credentials=True,
-        allow_methods=["GET", "POST", "PUT"],
-        allow_headers=["Content-Type", "X-InstaFlow"],
-    )
+    if settings is not None:
+        app.add_middleware(
+            CORSMiddleware, allow_origins=[settings.dashboard], allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT"],
+            allow_headers=["Content-Type", "X-InstaFlow"],
+        )
     app.include_router(webhook.router)
     app.include_router(admin.router)
 
     @app.get("/health")
-    def health(request: Request):
-        with request.app.state.db.transaction() as con:
-            con.execute("SELECT 1 FROM instaflow.accounts LIMIT 1")
+    async def health(request: Request):
+        async with request.state.runtime.db.transaction() as con:
+            await con.execute("SELECT 1 FROM instaflow.accounts LIMIT 1")
         return {"status": "healthy"}
 
     public = Path(__file__).with_name("dashboard")
-    if public.is_dir():
+    if cloud_runtime is None and public.is_dir():
         app.mount("/", StaticFiles(directory=public, html=True), name="dashboard")
 
     return app

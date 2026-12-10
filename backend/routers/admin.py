@@ -3,7 +3,6 @@ import hmac
 import re
 import secrets
 import time
-from threading import Semaphore
 from typing import Annotated
 from urllib.parse import urlsplit
 
@@ -17,7 +16,6 @@ from services.worker import refresh_delay
 
 router = APIRouter()
 InstagramID = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,32}$")]
-password_check = Semaphore(1)
 
 
 def digest(value):
@@ -25,20 +23,20 @@ def digest(value):
 
 
 def check_origin(request):
-    settings = request.app.state.settings
+    settings = request.state.runtime.settings
     if request.headers.get("origin") not in {settings.dashboard, settings.public_url}:
         raise HTTPException(403, "Invalid dashboard origin")
     if request.headers.get("x-instaflow") != "1":
         raise HTTPException(403, "Missing dashboard request header")
 
 
-def require_session(request: Request):
-    state = request.app.state
+async def require_session(request: Request):
+    state = request.state.runtime
     session = digest(request.cookies.get(state.settings.cookie, ""))
-    with state.db.transaction() as con:
-        active = con.execute("""
+    async with state.db.transaction() as con:
+        active = await con.one("""
             SELECT 1 FROM instaflow.sessions WHERE id=%s AND expires_at>now()
-        """, (session,)).fetchone()
+        """, (session,))
     if not active:
         raise HTTPException(401, "Sign in required")
     if request.method not in {"GET", "HEAD"}:
@@ -51,70 +49,66 @@ class Login(BaseModel):
 
 
 @router.post("/api/login", status_code=204)
-def login(request: Request, response: Response, credentials: Login):
+async def login(request: Request, response: Response, credentials: Login):
     check_origin(request)
-    state = request.app.state
+    state = request.state.runtime
     settings = state.settings
     slot = int(time.time()) // 300
-    with state.db.transaction() as con:
-        limit = con.execute("""
+    async with state.db.transaction() as con:
+        limit = await con.one("""
             INSERT INTO instaflow.login_limit VALUES (%s, 1)
             ON CONFLICT (slot) DO UPDATE SET attempts=instaflow.login_limit.attempts+1
             WHERE instaflow.login_limit.attempts < 8 RETURNING attempts
-        """, (slot,)).fetchone()
+        """, (slot,))
     if not limit:
         raise HTTPException(429, "Too many attempts. Try again in a few minutes.")
-    salt, expected = settings.admin_hash.split(":")
-    with password_check:
-        check = hashlib.scrypt(credentials.password.encode(), salt=bytes.fromhex(salt),
-                               n=32768, r=8, p=1, maxmem=64 << 20)
-    if not hmac.compare_digest(check, bytes.fromhex(expected)):
+    if not settings.verify_password(credentials.password):
         raise HTTPException(401, "Invalid password")
     session = secrets.token_urlsafe(32)
-    with state.db.transaction() as con:
-        con.execute("DELETE FROM instaflow.sessions WHERE id=%s",
+    async with state.db.transaction() as con:
+        await con.execute("DELETE FROM instaflow.sessions WHERE id=%s",
                     (digest(request.cookies.get(settings.cookie, "")),))
-        con.execute("INSERT INTO instaflow.sessions VALUES (%s, now()+interval '8 hours')", (digest(session),))
+        await con.execute("INSERT INTO instaflow.sessions VALUES (%s, now()+interval '8 hours')", (digest(session),))
     response.set_cookie(settings.cookie, session, max_age=28800, httponly=True,
                         secure=not settings.local, samesite="lax")
 
 
 @router.post("/api/logout", status_code=204)
-def logout(request: Request, response: Response, session=Depends(require_session)):
-    state = request.app.state
-    with state.db.transaction() as con:
-        con.execute("DELETE FROM instaflow.sessions WHERE id=%s", (session,))
+async def logout(request: Request, response: Response, session=Depends(require_session)):
+    state = request.state.runtime
+    async with state.db.transaction() as con:
+        await con.execute("DELETE FROM instaflow.sessions WHERE id=%s", (session,))
     response.delete_cookie(state.settings.cookie, secure=not state.settings.local, httponly=True, samesite="lax")
 
 
 @router.post("/api/accounts/connect")
-def connect(request: Request, session=Depends(require_session)):
-    state = request.app.state
+async def connect(request: Request, session=Depends(require_session)):
+    state = request.state.runtime
     value = secrets.token_urlsafe(32)
-    with state.db.transaction() as con:
-        con.execute("INSERT INTO instaflow.oauth_states VALUES (%s,%s,now()+interval '10 minutes')",
+    async with state.db.transaction() as con:
+        await con.execute("INSERT INTO instaflow.oauth_states VALUES (%s,%s,now()+interval '10 minutes')",
                     (digest(value), session))
     return {"url": state.instagram.authorization_url(value)}
 
 
 @router.get("/oauth/instagram/callback")
-def callback(request: Request, code: str = "", state: str = ""):
-    app = request.app.state
+async def callback(request: Request, code: str = "", state: str = ""):
+    app = request.state.runtime
     session = digest(request.cookies.get(app.settings.cookie, ""))
-    with app.db.transaction() as con:
-        valid = con.execute("""
+    async with app.db.transaction() as con:
+        valid = await con.one("""
             DELETE FROM instaflow.oauth_states
             WHERE id=%s AND session_id=%s AND expires_at>now()
                 AND EXISTS (SELECT 1 FROM instaflow.sessions s WHERE s.id=session_id AND s.expires_at>now())
             RETURNING id
-        """, (digest(state), session)).fetchone()
+        """, (digest(state), session))
     result = "denied"
     if valid and code:
         try:
-            account, username, token, lifetime = app.instagram.connect(code)
-            encrypted = app.settings.vault.encrypt(token.encode())
-            with app.db.transaction() as con:
-                con.execute("""
+            account, username, token, lifetime = await app.instagram.connect(code)
+            encrypted = await app.settings.vault.encrypt(token.encode())
+            async with app.db.transaction() as con:
+                await con.execute("""
                     INSERT INTO instaflow.accounts (id,username,token,expires_at,refresh_at,status)
                     VALUES (%s,%s,%s,now()+%s*interval '1 second',now()+%s*interval '1 second','connected')
                     ON CONFLICT (id) DO UPDATE SET username=excluded.username, token=excluded.token,
@@ -128,33 +122,33 @@ def callback(request: Request, code: str = "", state: str = ""):
 
 
 @router.post("/api/accounts/{account}/disconnect", status_code=204)
-def disconnect(request: Request, account: InstagramID, _=Depends(require_session)):
-    with request.app.state.db.transaction() as con:
-        con.execute("UPDATE instaflow.accounts SET status='disconnected', token=NULL WHERE id=%s", (account,))
-        con.execute("""
+async def disconnect(request: Request, account: InstagramID, _=Depends(require_session)):
+    async with request.state.runtime.db.transaction() as con:
+        await con.execute("UPDATE instaflow.accounts SET status='disconnected', token=NULL WHERE id=%s", (account,))
+        await con.execute("""
             UPDATE instaflow.events SET status='skipped', detail='account_disconnected',
                 comment_text=NULL, updated_at=now()
             WHERE account_id=%s AND status='queued'
         """, (account,))
 
 
-def account_token(app, account):
-    with app.db.transaction() as con:
-        row = con.execute("""
+async def account_token(app, account):
+    async with app.db.transaction() as con:
+        row = await con.one("""
             SELECT token FROM instaflow.accounts
             WHERE id=%s AND status='connected' AND expires_at>now()
-        """, (account,)).fetchone()
+        """, (account,))
     if not row:
         raise HTTPException(409, "Connect the account first")
-    return app.settings.vault.decrypt(bytes(row["token"])).decode()
+    return (await app.settings.vault.decrypt(bytes(row["token"]))).decode()
 
 
 @router.get("/api/accounts/{account}/reels")
-def reels(request: Request, account: InstagramID, after: str | None = None, _=Depends(require_session)):
-    app = request.app.state
-    token = account_token(app, account)
+async def reels(request: Request, account: InstagramID, after: str | None = None, _=Depends(require_session)):
+    app = request.state.runtime
+    token = await account_token(app, account)
     try:
-        return app.instagram.reels(account, token, after)
+        return await app.instagram.reels(account, token, after)
     except MetaError:
         raise HTTPException(502, "Instagram could not list reels") from None
 
@@ -193,20 +187,20 @@ class Campaign(BaseModel):
 
 
 @router.put("/api/accounts/{account}/campaigns/{media}", status_code=204)
-def save_campaign(request: Request, account: InstagramID, media: InstagramID,
+async def save_campaign(request: Request, account: InstagramID, media: InstagramID,
                   value: Campaign, _=Depends(require_session)):
-    app = request.app.state
+    app = request.state.runtime
     if value.active:
-        token = account_token(app, account)
+        token = await account_token(app, account)
         try:
-            if not app.instagram.verify_reel(account, token, media):
+            if not await app.instagram.verify_reel(account, token, media):
                 raise HTTPException(422, "Choose a reel owned by this account")
         except MetaError:
             raise HTTPException(502, "Instagram could not verify this reel") from None
-    with app.db.transaction() as con:
-        if not con.execute("SELECT 1 FROM instaflow.accounts WHERE id=%s", (account,)).fetchone():
+    async with app.db.transaction() as con:
+        if not await con.one("SELECT 1 FROM instaflow.accounts WHERE id=%s", (account,)):
             raise HTTPException(404, "Unknown account")
-        con.execute("""
+        await con.execute("""
             INSERT INTO instaflow.campaigns (account_id, media_id, name, keywords, message, link, disclosure, active)
             VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
             ON CONFLICT (account_id,media_id) DO UPDATE SET name=excluded.name,keywords=excluded.keywords,
@@ -216,19 +210,19 @@ def save_campaign(request: Request, account: InstagramID, media: InstagramID,
 
 
 @router.get("/api/dashboard")
-def dashboard(request: Request, _=Depends(require_session)):
-    with request.app.state.db.transaction() as con:
+async def dashboard(request: Request, _=Depends(require_session)):
+    async with request.state.runtime.db.transaction() as con:
         return {
-            "accounts": con.execute("""
+            "accounts": await con.all("""
                 SELECT id,username,expires_at,status FROM instaflow.accounts ORDER BY username
-            """).fetchall(),
-            "campaigns": con.execute("SELECT * FROM instaflow.campaigns ORDER BY updated_at DESC").fetchall(),
-            "recent": con.execute("""
+            """),
+            "campaigns": await con.all("SELECT * FROM instaflow.campaigns ORDER BY updated_at DESC"),
+            "recent": await con.all("""
                 SELECT account_id,comment_id,media_id,status,attempts,message_id,detail,received_at
                 FROM instaflow.events ORDER BY received_at DESC LIMIT 100
-            """).fetchall(),
-            "analytics": con.execute("""
+            """),
+            "analytics": await con.all("""
                 SELECT account_id,status,count(*) AS total FROM instaflow.events
                 WHERE received_at >= now()-interval '30 days' GROUP BY account_id,status
-            """).fetchall(),
+            """),
         }

@@ -5,7 +5,6 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
-from starlette.concurrency import run_in_threadpool
 
 router = APIRouter(prefix="/webhook")
 MAX_BYTES = 1_000_000
@@ -42,10 +41,9 @@ def comments(payload):
                 yield account, comment, media, text[:2200], timestamp
 
 
-def enqueue(db, items):
-    with db.transaction() as con:
-        with con.cursor() as cursor:
-            cursor.executemany("""
+async def enqueue(db, items):
+    async with db.transaction() as con:
+        await con.executemany("""
                 INSERT INTO instaflow.events (account_id, comment_id, media_id, comment_text, occurred_at)
                 SELECT id, %s, %s, %s, %s FROM instaflow.accounts
                 WHERE id = %s AND status = 'connected'
@@ -54,8 +52,8 @@ def enqueue(db, items):
 
 
 @router.get("", response_class=PlainTextResponse)
-def verify_webhook(request: Request):
-    config = request.app.state.settings
+async def verify_webhook(request: Request):
+    config = request.state.runtime.settings
     query = request.query_params
     token = query.get("hub.verify_token", "").encode()
     challenge = query.get("hub.challenge", "")
@@ -67,7 +65,7 @@ def verify_webhook(request: Request):
 
 @router.post("")
 async def handle_webhook(request: Request):
-    state = request.app.state
+    state = request.state.runtime
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > MAX_BYTES:
@@ -83,6 +81,6 @@ async def handle_webhook(request: Request):
     except (ValueError, AttributeError, TypeError):
         raise HTTPException(400, "Invalid event") from None
     if items:
-        await run_in_threadpool(enqueue, state.db, items)
+        await enqueue(state.db, items)
         state.wake.set()
     return {"status": "ok"}

@@ -1,0 +1,26 @@
+name = "gvk-instaflow"
+main = "backend/edge.py"
+compatibility_date = "2026-09-08"
+compatibility_flags = ["python_workers"]
+workers_dev = true
+preview_urls = false
+keep_vars = true
+
+[assets]
+directory = "./frontend/out"
+not_found_handling = "404-page"
+run_worker_first = ["/api/*", "/oauth/*", "/webhook", "/health"]
+
+[triggers]
+crons = ["* * * * *", "*/10 * * * *"]
+
+[observability]
+enabled = false
+
+[vars]
+GRAPH_API_VERSION = "v27.0"
+
+# Add this binding once Hyperdrive is provisioned. The binding ID is not a password.
+# [[hyperdrive]]
+# binding = "HYPERDRIVE"
+# id = "your-hyperdrive-configuration-id"
