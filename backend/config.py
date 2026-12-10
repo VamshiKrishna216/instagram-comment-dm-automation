@@ -39,12 +39,13 @@ class Settings:
         if not re.fullmatch(pattern, self.admin_hash):
             raise RuntimeError("Generate ADMIN_PASSWORD_HASH using hash_password.py")
 
-        self.app_id = required("INSTAGRAM_APP_ID")
-        if not self.app_id.isascii() or not self.app_id.isdecimal():
+        self.app_id = get("INSTAGRAM_APP_ID")
+        if self.app_id and (not self.app_id.isascii() or not self.app_id.isdecimal()):
             raise RuntimeError("Configure the numeric Instagram App ID")
-        self.app_secret = required("INSTAGRAM_APP_SECRET")
-        self.webhook_secret = required("META_WEBHOOK_APP_SECRET")
-        self.verify_token = required("WEBHOOK_VERIFY_TOKEN")
+        self.app_secret = get("INSTAGRAM_APP_SECRET")
+        self.webhook_secret = get("META_WEBHOOK_APP_SECRET")
+        self.verify_token = get("WEBHOOK_VERIFY_TOKEN")
+        self.meta_ready = all((self.app_id, self.app_secret, self.webhook_secret, self.verify_token))
         self.graph_version = required("GRAPH_API_VERSION")
         if not re.fullmatch(r"v[0-9]+\.[0-9]+", self.graph_version):
             raise RuntimeError("Configure a supported Meta Graph API version")

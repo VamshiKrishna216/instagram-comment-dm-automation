@@ -84,6 +84,8 @@ async def logout(request: Request, response: Response, session=Depends(require_s
 @router.post("/api/accounts/connect")
 async def connect(request: Request, session=Depends(require_session)):
     state = request.state.runtime
+    if not state.settings.meta_ready:
+        raise HTTPException(503, "Instagram app configuration is pending")
     value = secrets.token_urlsafe(32)
     async with state.db.transaction() as con:
         await con.execute("INSERT INTO instaflow.oauth_states VALUES (%s,%s,now()+interval '10 minutes')",
@@ -94,6 +96,8 @@ async def connect(request: Request, session=Depends(require_session)):
 @router.get("/oauth/instagram/callback")
 async def callback(request: Request, code: str = "", state: str = ""):
     app = request.state.runtime
+    if not app.settings.meta_ready:
+        raise HTTPException(503, "Instagram app configuration is pending")
     session = digest(request.cookies.get(app.settings.cookie, ""))
     async with app.db.transaction() as con:
         valid = await con.one("""

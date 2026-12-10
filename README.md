@@ -17,6 +17,8 @@ PostgreSQL deduplicates account and comment IDs and records every outcome. A sin
 5. In one Meta app, configure **Instagram API with Instagram Login**. Register the exact backend HTTPS OAuth redirect URL ending in `/oauth/instagram/callback`, then register `/webhook` with the configured verification token and subscribe to `comments`. Meta lists Live mode and Advanced Access for comment notifications and business verification for production access. Complete the applicable review, privacy and data deletion settings. [Meta webhook setup](https://developers.facebook.com/documentation/instagram-platform/webhooks/setup)
 6. Sign in to the dashboard and connect each professional account. Create a paused campaign for an owned reel, confirm the keyword, link and disclosure, and activate it. Have a consenting secondary account comment the advertised keyword. Confirm exactly one private reply and a matching sent log entry. Repeat against a second connected professional account.
 
+The dashboard and database health endpoint can run before Meta credentials are configured. Instagram account connection stays unavailable until all four Meta credential and webhook variables are set.
+
 ### Cloudflare Worker variables
 
 | Variable | Value |

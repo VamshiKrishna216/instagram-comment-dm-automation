@@ -19,8 +19,8 @@ enabled = false
 
 [vars]
 GRAPH_API_VERSION = "v27.0"
+PUBLIC_BASE_URL = "https://gvk-instaflow.gvkworkspace9.workers.dev"
 
-# Add this binding once Hyperdrive is provisioned. The binding ID is not a password.
-# [[hyperdrive]]
-# binding = "HYPERDRIVE"
-# id = "your-hyperdrive-configuration-id"
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "e25ee7ee7a29412ebc7189a2df34d4ee"

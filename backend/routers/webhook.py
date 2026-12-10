@@ -54,6 +54,8 @@ async def enqueue(db, items):
 @router.get("", response_class=PlainTextResponse)
 async def verify_webhook(request: Request):
     config = request.state.runtime.settings
+    if not config.verify_token:
+        raise HTTPException(503, "Instagram webhook configuration is pending")
     query = request.query_params
     token = query.get("hub.verify_token", "").encode()
     challenge = query.get("hub.challenge", "")
@@ -66,6 +68,8 @@ async def verify_webhook(request: Request):
 @router.post("")
 async def handle_webhook(request: Request):
     state = request.state.runtime
+    if not state.settings.webhook_secret:
+        raise HTTPException(503, "Instagram webhook configuration is pending")
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > MAX_BYTES:
